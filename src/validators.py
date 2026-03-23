@@ -7,14 +7,17 @@ import pandas as pd
 from src.config import ALL_COUNTRIES, CORE_POLICIES, EVENT_MAPPINGS, POLICY_EXCLUSIONS
 
 
-REQUIRED_COLUMNS = {"week_start", "country", "policy", "event_number", "rider_count"}
+BASE_REQUIRED_COLUMNS = {"country", "policy", "event_number", "rider_count"}
+TIME_COLUMN_ALTERNATIVES = ("week_start", "month_start")
 VALID_EVENT_NUMBERS = set(EVENT_MAPPINGS.keys())
 
 
 def validate_required_columns(df: pd.DataFrame) -> None:
-    missing = REQUIRED_COLUMNS - set(df.columns)
+    missing = BASE_REQUIRED_COLUMNS - set(df.columns)
     if missing:
         raise ValueError(f"Missing required columns: {sorted(missing)}")
+    if not any(c in df.columns for c in TIME_COLUMN_ALTERNATIVES):
+        raise ValueError(f"Missing time column: need one of {TIME_COLUMN_ALTERNATIVES}")
 
 
 def validate_event_numbers(df: pd.DataFrame) -> None:

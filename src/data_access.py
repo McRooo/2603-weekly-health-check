@@ -98,6 +98,51 @@ def load_weekly_policy_events(lookback_weeks: int, session: Session | None = Non
     return df
 
 
+def load_monthly_policy_events(lookback_months: int, session: Session | None = None) -> pd.DataFrame:
+    """Load monthly rider counts at country-policy-event grain (calendar month start)."""
+    own_session = False
+    if session is None:
+        own_session = True
+        session = get_session()
+
+    core_raw_policies = [input_policy_for_display(p) for p in CORE_POLICIES]
+    core_raw_policies = [p for p in core_raw_policies if p]
+    escaped_core = "', '".join(p.replace("'", "''") for p in core_raw_policies)
+
+    query = f"""
+        SELECT
+            DATE_TRUNC('MONTH', FLAG_DATE)::DATE AS MONTH_START,
+            COUNTRY_NAME AS COUNTRY,
+            POLICY_NAME AS POLICY,
+            EVENT_NUMBER,
+            COUNT(DISTINCT RIDER_ID) AS RIDER_COUNT
+        FROM {POLICY_EVENTS_TABLE}
+        WHERE FLAG_DATE >= DATEADD(MONTH, -{int(lookback_months)}, CURRENT_DATE())
+          AND COUNTRY_NAME IS NOT NULL
+          AND POLICY_NAME IN ('{escaped_core}')
+          {_excluded_policy_sql()}
+        GROUP BY 1,2,3,4
+        ORDER BY 1,2,3,4
+    """
+
+    rows = session.sql(query).collect()
+    if own_session:
+        session.close()
+
+    df = pd.DataFrame([r.as_dict() for r in rows])
+    if df.empty:
+        return pd.DataFrame(columns=["month_start", "country", "policy", "event_number", "rider_count"])
+
+    df.columns = [c.lower() for c in df.columns]
+    df["month_start"] = pd.to_datetime(df["month_start"]).dt.date
+    df["event_number"] = df["event_number"].astype(int)
+    df["rider_count"] = df["rider_count"].astype(int)
+
+    validate_required_columns(df)
+    validate_event_numbers(df)
+    return df
+
+
 def apply_policy_country_exclusions(df: pd.DataFrame) -> pd.DataFrame:
     """Apply per-policy market eligibility from config."""
     if df.empty:

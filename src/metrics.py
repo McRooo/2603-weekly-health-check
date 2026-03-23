@@ -138,17 +138,33 @@ def select_last_complete_weeks(df: pd.DataFrame, n_weeks: int = 4) -> pd.DataFra
     return df[mask].copy()
 
 
-def build_weekly_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate weekly totals by policy and event."""
+def select_last_complete_months(df: pd.DataFrame, n_months: int, period_col: str = "month_start") -> pd.DataFrame:
+    """Return rows belonging to the last N complete calendar months, excluding the current partial month."""
+    if df.empty:
+        return df.copy()
+
+    today = pd.Timestamp.today().normalize()
+    current_month_start = today.replace(day=1)
+    months = sorted(pd.to_datetime(df[period_col]).dt.normalize().unique())
+    complete_months = [m for m in months if m < current_month_start]
+    selected = complete_months[-n_months:]
+    if not selected:
+        return df.iloc[0:0].copy()
+    mask = pd.to_datetime(df[period_col]).dt.normalize().isin(selected)
+    return df[mask].copy()
+
+
+def build_period_policy_events_table(df: pd.DataFrame, period_col: str) -> pd.DataFrame:
+    """Aggregate totals by policy and event for each period (week or month)."""
     if df.empty:
         return pd.DataFrame(
-            columns=["week_start", "policy_display", "event_number", "event_label", "event_category", "event_type", "rider_count"]
+            columns=[period_col, "policy_display", "event_number", "event_label", "event_category", "event_type", "rider_count"]
         )
 
     out = (
-        df.groupby(["week_start", "policy_display", "event_number"], as_index=False)["rider_count"]
+        df.groupby([period_col, "policy_display", "event_number"], as_index=False)["rider_count"]
         .sum()
-        .sort_values(["week_start", "policy_display", "event_number"])
+        .sort_values([period_col, "policy_display", "event_number"])
     )
     out["event_label"] = out["event_number"].map(lambda x: EVENT_MAPPINGS[int(x)]["name"])
     out["event_category"] = out["event_number"].map(lambda x: EVENT_MAPPINGS[int(x)]["category"])
@@ -156,12 +172,12 @@ def build_weekly_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_weekly_country_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate weekly totals by country, policy and event."""
+def build_period_country_policy_events_table(df: pd.DataFrame, period_col: str) -> pd.DataFrame:
+    """Aggregate totals by country, policy and event for each period."""
     if df.empty:
         return pd.DataFrame(
             columns=[
-                "week_start",
+                period_col,
                 "country",
                 "policy_display",
                 "event_number",
@@ -173,14 +189,24 @@ def build_weekly_country_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
         )
 
     out = (
-        df.groupby(["week_start", "country", "policy_display", "event_number"], as_index=False)["rider_count"]
+        df.groupby([period_col, "country", "policy_display", "event_number"], as_index=False)["rider_count"]
         .sum()
-        .sort_values(["week_start", "country", "policy_display", "event_number"])
+        .sort_values([period_col, "country", "policy_display", "event_number"])
     )
     out["event_label"] = out["event_number"].map(lambda x: EVENT_MAPPINGS[int(x)]["name"])
     out["event_category"] = out["event_number"].map(lambda x: EVENT_MAPPINGS[int(x)]["category"])
     out["event_type"] = out["event_number"].map(lambda x: EVENT_MAPPINGS[int(x)]["type"])
     return out
+
+
+def build_weekly_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate weekly totals by policy and event."""
+    return build_period_policy_events_table(df, period_col="week_start")
+
+
+def build_weekly_country_policy_events_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate weekly totals by country, policy and event."""
+    return build_period_country_policy_events_table(df, period_col="week_start")
 
 
 def _warning_severity_from_ratio(ratio: float | None) -> str | None:
@@ -200,26 +226,30 @@ def _warning_emoji(severity: str) -> str:
     return {"yellow": "🟡", "orange": "🟠", "red": "🔴"}.get(severity, "⚪")
 
 
-def compute_latest_week_completion_warnings(
+def compute_latest_period_completion_warnings(
     df: pd.DataFrame,
+    period_col: str,
     include_country_ranking: bool = True,
     top_n_countries: int = 3,
 ) -> list[dict]:
     """
-    Compute warning rows for latest week only, for completion pairs:
+    Compute warning rows for latest period only (week or month), for completion pairs:
     - Notification Sent / Notification Flag (2/1)
     - Review Completed / Review Flag (4/3)
     """
     if df.empty:
         return []
 
-    required = {"week_start", "event_number", "rider_count"}
+    required = {period_col, "event_number", "rider_count"}
     if not required.issubset(df.columns):
         return []
 
-    latest_week = pd.to_datetime(df["week_start"]).max()
-    week_df = df[pd.to_datetime(df["week_start"]) == latest_week].copy()
-    if week_df.empty:
+    ps = pd.to_datetime(df[period_col])
+    latest_ts = ps.max()
+    if pd.isna(latest_ts):
+        return []
+    period_df = df[ps == latest_ts].copy()
+    if period_df.empty:
         return []
 
     pair_defs = [
@@ -229,31 +259,33 @@ def compute_latest_week_completion_warnings(
     warnings = []
 
     for flag_event, completed_event, event_name in pair_defs:
-        flag_total = float(week_df.loc[week_df["event_number"] == flag_event, "rider_count"].sum())
-        completed_total = float(week_df.loc[week_df["event_number"] == completed_event, "rider_count"].sum())
+        flag_total = float(period_df.loc[period_df["event_number"] == flag_event, "rider_count"].sum())
+        completed_total = float(period_df.loc[period_df["event_number"] == completed_event, "rider_count"].sum())
         ratio = None if flag_total <= 0 else (completed_total / flag_total)
         severity = _warning_severity_from_ratio(ratio)
         if severity is None:
             continue
 
+        period_date = pd.Timestamp(latest_ts).date()
         warning_row = {
             "emoji": _warning_emoji(severity),
             "severity": severity,
             "event_name": event_name,
             "compliance_pct": ratio * 100.0 if ratio is not None else None,
-            "latest_week": latest_week.date(),
+            "latest_period": period_date,
+            "latest_week": period_date,
             "top_countries": [],
         }
 
-        if include_country_ranking and "country" in week_df.columns:
+        if include_country_ranking and "country" in period_df.columns:
             flag_by_country = (
-                week_df[week_df["event_number"] == flag_event]
+                period_df[period_df["event_number"] == flag_event]
                 .groupby("country", as_index=False)["rider_count"]
                 .sum()
                 .rename(columns={"rider_count": "flag_count"})
             )
             comp_by_country = (
-                week_df[week_df["event_number"] == completed_event]
+                period_df[period_df["event_number"] == completed_event]
                 .groupby("country", as_index=False)["rider_count"]
                 .sum()
                 .rename(columns={"rider_count": "completed_count"})
@@ -269,3 +301,17 @@ def compute_latest_week_completion_warnings(
     severity_order = {"red": 0, "orange": 1, "yellow": 2}
     warnings.sort(key=lambda x: (severity_order.get(x["severity"], 9), x["event_name"]))
     return warnings
+
+
+def compute_latest_week_completion_warnings(
+    df: pd.DataFrame,
+    include_country_ranking: bool = True,
+    top_n_countries: int = 3,
+) -> list[dict]:
+    """Backward-compatible wrapper for latest complete week."""
+    return compute_latest_period_completion_warnings(
+        df,
+        period_col="week_start",
+        include_country_ranking=include_country_ranking,
+        top_n_countries=top_n_countries,
+    )
