@@ -127,7 +127,12 @@ def style_detail_pivot_table(df: pd.DataFrame):
     return d.style.apply(combined_styles, axis=None)
 
 
-def render_completion_warnings(warnings: list[dict], include_countries: bool = True) -> None:
+def render_completion_warnings(
+    warnings: list[dict],
+    include_countries: bool = True,
+    *,
+    bold_event_name: bool = False,
+) -> None:
     """Render issue labels for latest-week compliance warnings."""
     if not warnings:
         st.caption("No completion warnings for latest week (all shown pairs are >=90%).")
@@ -135,7 +140,12 @@ def render_completion_warnings(warnings: list[dict], include_countries: bool = T
     for item in warnings:
         pct = item.get("compliance_pct")
         pct_str = "-" if pct is None else f"{pct:.0f}%"
-        text = f"{item['emoji']} {item['event_name']}: {pct_str} compliance"
+        event = item["event_name"]
+        if bold_event_name:
+            event_part = f"**{event}**"
+        else:
+            event_part = event
+        text = f"{item['emoji']} {event_part}: {pct_str} compliance"
         top_countries = item.get("top_countries", [])
         if include_countries and top_countries:
             text += f" | Top impact countries: {', '.join(top_countries)}"
@@ -279,6 +289,31 @@ else:
 
     def _week_col_label(week_val) -> str:
         return pd.to_datetime(week_val).strftime("%Y-%m-%d")
+
+    if not table_1.empty:
+        _present = set(table_1["policy_display"].unique())
+        _ordered_summary = [p for p in DETAIL_POLICY_ORDER if p in _present]
+        _ordered_summary += sorted([p for p in _present if p not in DETAIL_POLICY_ORDER])
+        with st.expander("Latest-week completion warnings (summary by policy)", expanded=False):
+            st.caption(
+                "Latest complete week only — same labels as above each policy table "
+                "(Notification Sent & Review Completed vs flags)."
+            )
+            _any_summary = False
+            for _policy in _ordered_summary:
+                _sub = table_2[table_2["policy_display"] == _policy].copy()
+                _w = compute_latest_week_completion_warnings(
+                    _sub,
+                    include_country_ranking=True,
+                    top_n_countries=3,
+                )
+                if not _w:
+                    continue
+                _any_summary = True
+                st.markdown(f"## {_policy}")
+                render_completion_warnings(_w, include_countries=True, bold_event_name=True)
+            if not _any_summary:
+                st.caption("No completion warnings for latest week (all shown pairs are ≥90%).")
 
     st.markdown("**All policy events per week** (one table per policy; columns are weeks)")
     st.caption(
