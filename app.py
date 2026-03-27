@@ -27,6 +27,7 @@ from src.metrics import (
     select_last_complete_months,
     select_last_complete_weeks,
 )
+from src.rider_conversion.streamlit_page import render_rider_conversion_page
 
 st.set_page_config(page_title="MAR Health Check", layout="wide")
 
@@ -346,13 +347,23 @@ def render_detail_events_view(
                     st.dataframe(style_detail_pivot_table(display_country), use_container_width=True, hide_index=True)
 
 
+view = st.sidebar.radio(
+    "Page",
+    options=[
+        "Health Check",
+        "Detailed Weekly Events",
+        "Detailed Monthly Events",
+        "Rider conversion",
+    ],
+)
+
+if view == "Rider conversion":
+    render_rider_conversion_page()
+    st.stop()
+
 st.title("MAR Health Check")
 st.caption("Compact weekly monitoring by country x policy x event type.")
 
-view = st.sidebar.radio(
-    "Page",
-    options=["Health Check", "Detailed Weekly Events", "Detailed Monthly Events"],
-)
 if view != "Detailed Monthly Events":
     lookback_weeks = st.sidebar.slider("Lookback weeks", min_value=6, max_value=26, value=DEFAULT_LOOKBACK_WEEKS)
 else:
