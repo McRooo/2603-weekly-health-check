@@ -226,16 +226,24 @@ def _warning_emoji(severity: str) -> str:
     return {"yellow": "🟡", "orange": "🟠", "red": "🔴"}.get(severity, "⚪")
 
 
+DEFAULT_COMPLETION_PAIR_DEFS: list[tuple[int, int, str]] = [
+    (1, 2, "Notification Sent"),
+    (3, 4, "Review Completed"),
+    (5, 6, "Termination Completed"),
+]
+
+
 def compute_latest_period_completion_warnings(
     df: pd.DataFrame,
     period_col: str,
     include_country_ranking: bool = True,
     top_n_countries: int = 3,
+    *,
+    pair_defs: list[tuple[int, int, str]] | None = None,
 ) -> list[dict]:
     """
     Compute warning rows for latest period only (week or month), for completion pairs:
-    - Notification Sent / Notification Flag (2/1)
-    - Review Completed / Review Flag (4/3)
+    completed ÷ flag ratios below thresholds (default: notification, review, termination rows).
     """
     if df.empty:
         return []
@@ -252,13 +260,10 @@ def compute_latest_period_completion_warnings(
     if period_df.empty:
         return []
 
-    pair_defs = [
-        (1, 2, "Notification Sent"),
-        (3, 4, "Review Completed"),
-    ]
+    defs = pair_defs if pair_defs is not None else DEFAULT_COMPLETION_PAIR_DEFS
     warnings = []
 
-    for flag_event, completed_event, event_name in pair_defs:
+    for flag_event, completed_event, event_name in defs:
         flag_total = float(period_df.loc[period_df["event_number"] == flag_event, "rider_count"].sum())
         completed_total = float(period_df.loc[period_df["event_number"] == completed_event, "rider_count"].sum())
         ratio = None if flag_total <= 0 else (completed_total / flag_total)

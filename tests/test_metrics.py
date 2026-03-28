@@ -130,6 +130,19 @@ def test_latest_week_completion_warnings_flags_and_ranks_countries():
     assert notif["top_countries"][0] == "UK"
 
 
+def test_latest_week_completion_warnings_includes_termination_pair():
+    df = pd.DataFrame(
+        [
+            {"week_start": "2026-03-09", "country": "UK", "event_number": 5, "rider_count": 100},
+            {"week_start": "2026-03-09", "country": "UK", "event_number": 6, "rider_count": 40},
+        ]
+    )
+    warnings = compute_latest_week_completion_warnings(df, include_country_ranking=False)
+    term = [w for w in warnings if w["event_name"] == "Termination Completed"]
+    assert len(term) == 1
+    assert term[0]["severity"] == "red"
+
+
 def test_latest_week_completion_warnings_excludes_healthy_rows():
     df = pd.DataFrame(
         [

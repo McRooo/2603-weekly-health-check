@@ -41,6 +41,33 @@ def last_complete_calendar_month(*, today: date | None = None) -> AnalysisWindow
     return AnalysisWindow(first_prev, last_day_prev)
 
 
+def last_n_complete_week_starts(n: int, *, today: date | None = None) -> list[date]:
+    """
+    Return the Monday of each of the last `n` **complete** ISO weeks (strictly before
+    the current week's Monday). Oldest first — same notion as `select_last_complete_weeks`
+    in `src.metrics` when the dataframe contains those weeks.
+    """
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    t = pd.Timestamp(today or date.today()).normalize()
+    current_week_start = t - pd.Timedelta(days=int(t.weekday()))
+    mondays: list[date] = []
+    for k in range(1, n + 1):
+        monday = current_week_start - pd.Timedelta(days=7 * k)
+        mondays.append(monday.date())
+    mondays.reverse()
+    return mondays
+
+
+def cohort_window_for_week_starts(weeks: list[date]) -> AnalysisWindow:
+    """Inclusive flag-date bounds: Monday of the earliest week through Sunday of the latest."""
+    if not weeks:
+        raise ValueError("weeks must be non-empty")
+    start = min(weeks)
+    end = max(weeks) + timedelta(days=6)
+    return AnalysisWindow(start_date=start, end_date=end)
+
+
 def analysis_window_from_lookback_weeks(weeks: int, *, end: date | None = None) -> AnalysisWindow:
     """Approximate [end - 7*weeks, end] inclusive; for tests and ad-hoc scripts only."""
     if weeks < 1:
@@ -65,3 +92,34 @@ def analysis_window_from_ui_mode(
     if mode == "custom":
         return AnalysisWindow(custom_start, custom_end)
     raise ValueError(f"Unknown mode {mode!r}")
+
+def last_n_complete_month_starts(n: int, *, today: date | None = None) -> list[date]:
+    """
+    First calendar day of each of the last `n` complete months (current partial month excluded),
+    oldest first — aligns with `flag_cohort_month` on pairing output.
+    """
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    t = today or date.today()
+    first_this = t.replace(day=1)
+    last_day_prev = first_this - timedelta(days=1)
+    d = last_day_prev.replace(day=1)
+    months_newest_first: list[date] = []
+    for _ in range(n):
+        months_newest_first.append(d)
+        d = (d.replace(day=1) - timedelta(days=1)).replace(day=1)
+    return list(reversed(months_newest_first))
+
+
+def cohort_window_for_month_starts(month_starts: list[date]) -> AnalysisWindow:
+    """Inclusive flag-date bounds covering the listed calendar months."""
+    if not month_starts:
+        raise ValueError("month_starts must be non-empty")
+    start = min(month_starts)
+    mx = max(month_starts)
+    if mx.month == 12:
+        end = date(mx.year, 12, 31)
+    else:
+        end = date(mx.year, mx.month + 1, 1) - timedelta(days=1)
+    return AnalysisWindow(start_date=start, end_date=end)
+

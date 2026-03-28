@@ -81,7 +81,8 @@ def test_pair_single_flag_converted():
     assert out.iloc[0]["flag_cohort_month"] == date(2026, 1, 1)
 
 
-def test_pair_fifo_two_flags_one_completion():
+def test_pair_batch_two_flags_one_completion_both_convert():
+    """One completion in the 28d window satisfies all outstanding notification flags."""
     cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 1, 31))
     events = pd.DataFrame(
         [
@@ -92,11 +93,10 @@ def test_pair_fifo_two_flags_one_completion():
     )
     out = pair_flags_to_completions(events, cohort)
     assert len(out) == 2
-    conv = out[out["status"] == "converted"]
-    pend = out[out["status"] == "pending"]
-    assert len(conv) == 1
-    assert len(pend) == 1
-    assert conv.iloc[0]["flag_date"] == date(2026, 1, 1)
+    assert (out["status"] == "converted").all()
+    assert set(out["flag_date"].tolist()) == {date(2026, 1, 1), date(2026, 1, 2)}
+    assert out["completed_date"].iloc[0] == date(2026, 1, 10)
+    assert out["completed_date"].iloc[1] == date(2026, 1, 10)
 
 
 def test_completion_before_flag_skipped_for_later_flag():
@@ -158,3 +158,132 @@ def test_summarize_by_flag_week():
     assert summ["n_flags"].sum() == 2
     tot = summarize_cohort_totals(pairs)
     assert tot["n_flags"].iloc[0] == 2
+
+def test_pair_batch_flag_left_of_window_stays_pending():
+    """Flag earlier than (C − 28) is not matched by completion C; may remain pending if no other completion applies."""
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 3, 31))
+    events = pd.DataFrame(
+        [
+            {"rider_id": 1, "flag_date": date(2026, 1, 1), "country": "UK", "policy_display": "Slow Service", "event_number": 1},
+            {"rider_id": 1, "flag_date": date(2026, 2, 1), "country": "UK", "policy_display": "Slow Service", "event_number": 2},
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["flag_date"] == date(2026, 1, 1)
+    # Feb 1 window is [Jan 4, Feb 1]; Jan 1 is before Jan 4
+    assert pd.isna(row["completed_date"])
+    assert row["status"] == "pending"
+
+
+def test_termination_sweep_cross_policy_satisfies_pending_notification():
+    """Event 6 on one policy clears pending notification flag on another policy for same rider."""
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 3, 31))
+    events = pd.DataFrame(
+        [
+            {"rider_id": 1, "flag_date": date(2026, 2, 10), "country": "UK", "policy_display": "Slow Service", "event_number": 1},
+            {"rider_id": 1, "flag_date": date(2026, 2, 15), "country": "UK", "policy_display": "Missing Items", "event_number": 6},
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["status"] == "converted"
+    assert row["completed_date"] == date(2026, 2, 15)
+    assert int(row["completed_event_number"]) == 6
+    assert row["pairing_source"] == "termination_sweep"
+
+
+def test_termination_sweep_does_not_clear_flag_before_window():
+    """Flag before [C−28, C] stays pending when only a later termination completes."""
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 3, 31))
+    events = pd.DataFrame(
+        [
+            {"rider_id": 2, "flag_date": date(2026, 1, 1), "country": "UK", "policy_display": "Slow Service", "event_number": 1},
+            {"rider_id": 2, "flag_date": date(2026, 2, 1), "country": "UK", "policy_display": "Missing Items", "event_number": 6},
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["flag_date"] == date(2026, 1, 1)
+    # Feb 1 window is [Jan 4, Feb 1]; Jan 1 is before Jan 4
+    assert row["status"] == "pending"
+    assert row["pairing_source"] == "batch"
+
+
+def test_last_n_complete_month_starts_oldest_first():
+    from src.rider_conversion.periods import last_n_complete_month_starts
+
+    ms = last_n_complete_month_starts(3, today=date(2026, 3, 28))
+    assert len(ms) == 3
+    assert ms[0] < ms[-1]
+    assert all(d.day == 1 for d in ms)
+
+
+def test_build_satisfaction_pivot_emitted_satisfied():
+    from src.rider_conversion.satisfaction_view import build_satisfaction_pivot_for_policy
+
+    pairs = pd.DataFrame(
+        [
+            {
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "flag_event_number": 1,
+                "flag_cohort_week": date(2026, 3, 2),
+                "status": "converted",
+            },
+            {
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "flag_event_number": 1,
+                "flag_cohort_week": date(2026, 3, 2),
+                "status": "pending",
+            },
+        ]
+    )
+    out = build_satisfaction_pivot_for_policy(
+        pairs,
+        "Slow Service",
+        period_col="flag_cohort_week",
+        period_keys=[date(2026, 3, 2)],
+        format_period_column=lambda d: d.isoformat(),
+    )
+    assert not out.empty
+    em = out[out["Slow Service Metric"].str.endswith("Emitted")].iloc[0]
+    sat = out[out["Slow Service Metric"].str.endswith("Satisfied")].iloc[0]
+    assert int(em["2026-03-02"]) == 2
+    assert int(sat["2026-03-02"]) == 1
+
+
+def test_missed_flags_table_pending_only():
+    from src.rider_conversion.satisfaction_view import _missed_flags_table
+
+    pairs = pd.DataFrame(
+        [
+            {
+                "rider_id": 10,
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "flag_event_number": 1,
+                "flag_date": date(2026, 3, 1),
+                "status": "pending",
+            },
+            {
+                "rider_id": 20,
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "flag_event_number": 3,
+                "flag_date": date(2026, 3, 10),
+                "status": "converted",
+            },
+        ]
+    )
+    out = _missed_flags_table(pairs)
+    assert len(out) == 1
+    assert int(out["Rider ID"].iloc[0]) == 10
+    assert out["Policy"].iloc[0] == "Slow Service"
+    assert out["Country"].iloc[0] == "UK"
+    assert "Notification" in out["Event"].iloc[0]
+

@@ -28,6 +28,7 @@ from src.metrics import (
     select_last_complete_weeks,
 )
 from src.rider_conversion.streamlit_page import render_rider_conversion_page
+from src.rider_conversion.satisfaction_view import render_flag_satisfaction_page
 
 st.set_page_config(page_title="MAR Health Check", layout="wide")
 
@@ -116,7 +117,7 @@ def style_detail_pivot_table(df: pd.DataFrame):
             except (ValueError, TypeError, KeyError):
                 continue
 
-        for flag_e, comp_e in ((1, 2), (3, 4)):
+        for flag_e, comp_e in ((1, 2), (3, 4), (5, 6)):
             if flag_e not in ev_to_i or comp_e not in ev_to_i:
                 continue
             ri, ci = ev_to_i[flag_e], ev_to_i[comp_e]
@@ -354,11 +355,16 @@ view = st.sidebar.radio(
         "Detailed Weekly Events",
         "Detailed Monthly Events",
         "Rider conversion",
+        "Flag satisfaction",
     ],
 )
 
 if view == "Rider conversion":
     render_rider_conversion_page()
+    st.stop()
+
+if view == "Flag satisfaction":
+    render_flag_satisfaction_page()
     st.stop()
 
 st.title("MAR Health Check")

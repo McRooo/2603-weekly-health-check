@@ -1,17 +1,22 @@
 """
-FIFO pairing: each flag event (1,3,5) matches the earliest unused completion (2,4,6)
-on or after that flag's date, per rider × policy_display × country.
+Batch lookback pairing: each completion (2/4/6) can satisfy every outstanding flag (1/3/5)
+of that pair type whose flag date lies in [completion_date − BATCH_LOOKBACK_DAYS, completion_date],
+per rider × policy_display × country. Completions are processed in date order.
+
+After batch pairing, a rider-level **termination sweep** applies: any Termination Completed (6)
+on date C clears still-pending flags (1/3/5) for that rider on any policy with flag_date in
+[C − BATCH_LOOKBACK_DAYS, C].
 
 Each source row is one occurrence; duplicate (rider, day, event) rows are distinct.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
-from src.config import CATCHUP_PAIRS, EVENT_MAPPINGS
+from src.config import BATCH_LOOKBACK_DAYS, CATCHUP_PAIRS, EVENT_MAPPINGS
 
 from src.rider_conversion.periods import AnalysisWindow
 
@@ -26,25 +31,43 @@ def _month_start(d: date) -> date:
     return d.replace(day=1)
 
 
-def _pair_fifo_one_pair(flag_dates: list[date], comp_dates: list[date]) -> list[tuple[date, date | None]]:
-    """For each flag in order, take earliest unused completion with date >= flag."""
-    ci = 0
-    n = len(comp_dates)
-    out: list[tuple[date, date | None]] = []
-    for f in flag_dates:
-        while ci < n and comp_dates[ci] < f:
-            ci += 1
-        if ci < n:
-            out.append((f, comp_dates[ci]))
-            ci += 1
-        else:
-            out.append((f, None))
-    return out
+def _pair_batch_lookback(
+    flag_dates: list[date],
+    comp_dates: list[date],
+    *,
+    lookback_days: int,
+) -> list[tuple[date, date | None]]:
+    """
+    For each flag index, return (flag_date, completion_date or None).
+
+    Process each completion occurrence in chronological order; each completion C assigns
+    all still-unassigned flags with flag_date in [C - lookback_days, C] (inclusive).
+    """
+    n = len(flag_dates)
+    if n == 0:
+        return []
+
+    unassigned = set(range(n))
+    completed_at: dict[int, date | None] = {i: None for i in range(n)}
+
+    comp_indices = sorted(range(len(comp_dates)), key=lambda j: (comp_dates[j], j))
+    for j in comp_indices:
+        C = comp_dates[j]
+        window_start = C - timedelta(days=lookback_days)
+        to_assign = sorted(
+            i for i in unassigned if window_start <= flag_dates[i] <= C
+        )
+        for i in to_assign:
+            completed_at[i] = C
+            unassigned.discard(i)
+
+    return [(flag_dates[i], completed_at[i]) for i in range(n)]
 
 
 def pair_flags_to_completions(events_df: pd.DataFrame, cohort_window: AnalysisWindow) -> pd.DataFrame:
     """
-    Run FIFO on all rows in events_df; return one row per flag occurrence in cohort_window.
+    Run batch lookback pairing on all rows in events_df; return one row per flag occurrence
+    in cohort_window.
 
     Expects scoped columns: rider_id, flag_date, country, policy_display, event_number.
     """
@@ -61,6 +84,7 @@ def pair_flags_to_completions(events_df: pd.DataFrame, cohort_window: AnalysisWi
         "flag_cohort_week",
         "flag_cohort_month",
         "event_category",
+        "pairing_source",
     ]
     if events_df.empty:
         return pd.DataFrame(columns=cols)
@@ -87,7 +111,11 @@ def pair_flags_to_completions(events_df: pd.DataFrame, cohort_window: AnalysisWi
             comp_rows = sub[sub["event_number"] == comp_e]
             flag_dates = flag_rows["flag_date"].tolist()
             comp_dates = comp_rows["flag_date"].tolist()
-            paired = _pair_fifo_one_pair(flag_dates, comp_dates)
+            paired = _pair_batch_lookback(
+                flag_dates,
+                comp_dates,
+                lookback_days=BATCH_LOOKBACK_DAYS,
+            )
 
             for fd, cd in paired:
                 if fd < cohort_window.start_date or fd > cohort_window.end_date:
@@ -113,11 +141,53 @@ def pair_flags_to_completions(events_df: pd.DataFrame, cohort_window: AnalysisWi
                         "flag_cohort_week": _week_start_monday(fd),
                         "flag_cohort_month": _month_start(fd),
                         "event_category": cat,
+                        "pairing_source": "batch",
                     }
                 )
 
     if not rows_out:
         return pd.DataFrame(columns=cols)
 
+    _apply_termination_rider_sweep(rows_out, work, lookback_days=BATCH_LOOKBACK_DAYS)
+
     out = pd.DataFrame(rows_out)
     return out[cols]
+
+
+def _apply_termination_rider_sweep(
+    rows_out: list[dict],
+    events_df: pd.DataFrame,
+    *,
+    lookback_days: int,
+) -> None:
+    """
+    After batch pairing: any Termination Completed (event 6) on date C for rider_id satisfies every
+    still-pending flag row (types 1/3/5, any policy/country) with flag_date in [C − lookback_days, C].
+    Mutates rows_out in place.
+    """
+    term = events_df[events_df["event_number"] == 6]
+    if term.empty:
+        return
+    t = term.copy()
+    t["flag_date"] = pd.to_datetime(t["flag_date"]).dt.date
+    sweep_keys = t[["rider_id", "flag_date"]].drop_duplicates().sort_values("flag_date")
+    for _, sk in sweep_keys.iterrows():
+        rid = sk["rider_id"]
+        c_date = sk["flag_date"]
+        window_start = c_date - timedelta(days=lookback_days)
+        for row in rows_out:
+            if row.get("status") != "pending":
+                continue
+            if row["rider_id"] != rid:
+                continue
+            fe = int(row["flag_event_number"])
+            if fe not in (1, 3, 5):
+                continue
+            fd = row["flag_date"]
+            if not (window_start <= fd <= c_date):
+                continue
+            row["status"] = "converted"
+            row["completed_date"] = c_date
+            row["completed_event_number"] = 6
+            row["days_to_complete"] = (c_date - fd).days
+            row["pairing_source"] = "termination_sweep"

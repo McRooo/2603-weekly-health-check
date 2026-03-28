@@ -55,7 +55,7 @@ def _cached_rider_pipeline(
 def render_rider_conversion_page() -> None:
     st.title("Rider conversion")
     st.caption(
-        "Rider-level FIFO pairing (notification / review / offboarding flags → completions). "
+        "Rider-level batch pairing (28-day lookback) plus termination rider sweep (event 6 can clear pending 1/3/5 on any policy). "
         "Latency is whole days from FLAG_DATE. Distinct from aggregate WoW / catch-up on the other pages."
     )
 
@@ -202,7 +202,75 @@ def render_rider_conversion_page() -> None:
         st.caption("No summary rows.")
 
     with st.expander("Pair-level sample (up to 500 rows)"):
-        show_rider = st.checkbox("Include rider_id", value=False)
+        show_rider = st.checkbox("Include rider_id", value=False, key="pair_sample_show_rider")
         sample = filt.head(500).copy()
         cols = [c for c in sample.columns if c != "rider_id" or show_rider]
         st.dataframe(sample[cols], use_container_width=True, hide_index=True)
+
+    _render_pending_ground_truth_table(filt, key_prefix="")
+
+
+def _render_pending_ground_truth_table(filt: pd.DataFrame, *, key_prefix: str = "") -> None:
+    """Full pending rows for comparing pairing output to Snowflake / ops ground truth."""
+    pending_base = filt[filt["status"] == "pending"].copy()
+    st.subheader("Pending flags (ground truth check)")
+    st.caption(
+        "These rows have **status = pending** after batch pairing (28-day lookback) and **termination sweep**: "
+        "typically no matching completion in the loaded data within the window ending on or before As-of, "
+        "or the flag date is outside every completion's lookback window (and no rider-level termination "
+        "in [C−28, C] cleared them). Use filters to narrow the list."
+    )
+    if pending_base.empty:
+        st.info("No pending flags for the current filters.")
+        return
+
+    pol_opts = sorted(pending_base["policy_display"].dropna().unique())
+    co_opts = sorted(pending_base["country"].dropna().unique())
+    cat_opts = sorted(pending_base["event_category"].dropna().unique())
+
+    with st.expander("Filters for pending table", expanded=True):
+        fp = st.multiselect(
+            "Policies", options=pol_opts, default=pol_opts, key=f"{key_prefix}gt_pending_policies"
+        )
+        fc = st.multiselect(
+            "Countries", options=co_opts, default=co_opts, key=f"{key_prefix}gt_pending_countries"
+        )
+        fcat = st.multiselect(
+            "Event category", options=cat_opts, default=cat_opts, key=f"{key_prefix}gt_pending_categories"
+        )
+
+    sub = pending_base[
+        pending_base["policy_display"].isin(fp)
+        & pending_base["country"].isin(fc)
+        & pending_base["event_category"].isin(fcat)
+    ]
+    if sub.empty:
+        st.warning("No rows match the pending-table filters.")
+        return
+
+    def _ev_name(n: object) -> str:
+        return EVENT_MAPPINGS[int(n)]["name"]
+
+    disp = pd.DataFrame(
+        {
+            "Rider ID": sub["rider_id"],
+            "Policy": sub["policy_display"],
+            "Flag event": sub["flag_event_number"].map(_ev_name),
+            "Expected completion event": sub["completed_event_number"].map(_ev_name),
+            "Flag date": sub["flag_date"],
+            "Completion date": sub["completed_date"].apply(lambda x: "—" if pd.isna(x) or x is None else x),
+            "Country": sub["country"],
+        }
+    )
+    disp = disp.sort_values(["Flag date", "Rider ID", "Policy"], ascending=[False, True, True])
+    st.dataframe(disp, use_container_width=True, hide_index=True)
+    st.caption(f"**{len(disp):,}** pending row(s) shown (all matching filters).")
+    csv = disp.to_csv(index=False).encode("utf-8")
+    dl_name = "fifo_weekly_pending_flags.csv" if key_prefix else "rider_conversion_pending_flags.csv"
+    st.download_button(
+        label="Download pending rows as CSV",
+        data=csv,
+        file_name=dl_name,
+        mime="text/csv",
+        key=f"{key_prefix}gt_pending_download",
+    )

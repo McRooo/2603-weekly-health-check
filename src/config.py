@@ -19,6 +19,9 @@ EVENT_MAPPINGS = {
 
 CATCHUP_PAIRS = [(1, 2), (3, 4), (5, 6)]
 
+# Flag→completion pairing: one completion assigns all unassigned flags in [C−N, C] (inclusive).
+BATCH_LOOKBACK_DAYS = 28
+
 # Scope + mappings copied from sister project
 POLICY_NAME_MAPPINGS = {
     "BAU OMDNR": "OMDNR",
