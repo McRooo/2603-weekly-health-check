@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
-from src.config import EVENT_MAPPINGS
+from src.config import EVENT_MAPPINGS, PARENT_NOTIFICATION_PROXY_DAYS
 
 from src.rider_conversion.pairing import pair_flags_to_completions
 from src.rider_conversion.periods import (
@@ -99,15 +99,77 @@ FLAG_EVENTS = (1, 3, 5)
 # Main per-policy satisfaction table only: compact viewport (~5 rows); per-country tables use full height.
 _DATAFRAME_SCROLL_HEIGHT_PX = 240
 
+_MISSED_EXPORT_COLS = [
+    "Rider ID",
+    "Policy",
+    "Country",
+    "Event",
+    "Flag date",
+    "Parent Rider ID",
+    "Parent rider received Notification sent?",
+]
 
-def _missed_flags_table(pairs_sub: pd.DataFrame) -> pd.DataFrame:
-    """Pending flag rows: rider, policy, country, event label, flag date (sorted newest first)."""
+
+def _parent_received_notification_sent(
+    scoped_events: pd.DataFrame,
+    *,
+    parent_rider_id: object,
+    policy_display: object,
+    country: object,
+    sub_flag_date: date,
+) -> bool:
+    """True if parent has event 2 for same policy/country with flag_date in [sub_flag, sub_flag + proxy days]."""
+    if parent_rider_id is None or pd.isna(parent_rider_id):
+        return False
+    pid = int(parent_rider_id)
+    se = scoped_events
+    rid = pd.to_numeric(se["rider_id"], errors="coerce").astype("Int64")
+    comps = se[(rid == pid) & (se["event_number"] == 2) & (se["policy_display"] == policy_display) & (se["country"] == country)]
+    if comps.empty:
+        return False
+    end_d = sub_flag_date + timedelta(days=PARENT_NOTIFICATION_PROXY_DAYS)
+    dts = pd.to_datetime(comps["flag_date"]).dt.date
+    return bool(((dts >= sub_flag_date) & (dts <= end_d)).any())
+
+
+def _missed_flags_table(
+    pairs_sub: pd.DataFrame,
+    scoped_events: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Pending flag rows: rider, policy, country, event, flag date; parent id + parent notification (export)."""
     missed = pairs_sub[pairs_sub["status"] == "pending"].copy()
     if missed.empty:
-        return pd.DataFrame(columns=["Rider ID", "Policy", "Country", "Event", "Flag date"])
+        return pd.DataFrame(columns=_MISSED_EXPORT_COLS)
 
     def _ev_name(n: object) -> str:
         return EVENT_MAPPINGS[int(n)]["name"]
+
+    has_parent_col = "parent_rider_id" in missed.columns
+    parent_id_cells: list[object] = []
+    parent_notif_cells: list[str] = []
+    for _, row in missed.iterrows():
+        pr = row["parent_rider_id"] if has_parent_col else pd.NA
+        if not has_parent_col or pd.isna(pr):
+            parent_id_cells.append("")
+        else:
+            parent_id_cells.append(int(pr))
+        fe = int(row["flag_event_number"])
+        if fe != 1:
+            parent_notif_cells.append("N/A")
+        elif not has_parent_col or pd.isna(pr):
+            parent_notif_cells.append("N/A")
+        elif scoped_events is None or scoped_events.empty:
+            parent_notif_cells.append("N/A")
+        elif _parent_received_notification_sent(
+            scoped_events,
+            parent_rider_id=pr,
+            policy_display=row["policy_display"],
+            country=row["country"],
+            sub_flag_date=pd.to_datetime(row["flag_date"]).date(),
+        ):
+            parent_notif_cells.append("Yes")
+        else:
+            parent_notif_cells.append("No")
 
     out = pd.DataFrame(
         {
@@ -116,6 +178,8 @@ def _missed_flags_table(pairs_sub: pd.DataFrame) -> pd.DataFrame:
             "Country": missed["country"],
             "Event": missed["flag_event_number"].map(_ev_name),
             "Flag date": missed["flag_date"],
+            "Parent Rider ID": parent_id_cells,
+            "Parent rider received Notification sent?": parent_notif_cells,
         }
     )
     return out.sort_values(["Flag date", "Rider ID"], ascending=[False, True])
@@ -245,7 +309,7 @@ def _cached_pairs_for_window(
     )
     scoped = scope_rider_policy_events(raw)
     pairs = pair_flags_to_completions(scoped, window)
-    return len(raw), len(scoped), pairs
+    return len(raw), len(scoped), pairs, scoped
 
 
 def render_flag_satisfaction_page() -> None:
@@ -299,7 +363,7 @@ def render_flag_satisfaction_page() -> None:
     )
 
     try:
-        n_raw, n_scoped, pairs = _cached_pairs_for_window(
+        n_raw, n_scoped, pairs, scoped = _cached_pairs_for_window(
             window.start_date.isoformat(),
             window.end_date.isoformat(),
             as_of.isoformat(),
@@ -337,7 +401,7 @@ def render_flag_satisfaction_page() -> None:
         st.info("No rows after filters.")
         return
 
-    missed_export_all = _missed_flags_table(filt)
+    missed_export_all = _missed_flags_table(filt, scoped_events=scoped)
     head_l, head_m, head_r = st.columns([3, 1, 1])
     with head_l:
         st.title("Flag satisfaction (pairing)")
@@ -359,7 +423,7 @@ def render_flag_satisfaction_page() -> None:
     st.caption(
         "Individual flag occurrences emitted in each week or month vs how many are satisfied so far "
         "(batch pairing + termination sweep). Same As-of and load rules as Rider conversion. "
-        f"CSV export: all pending rows matching filters ({len(missed_export_all):,} row(s))."
+        f"CSV export: all pending rows matching filters ({len(missed_export_all):,} row(s)); includes Parent Rider ID and parent Notification sent (7-day window)."
     )
 
     st.metric("Scoped event rows", f"{n_scoped:,}")
@@ -432,14 +496,16 @@ def render_flag_satisfaction_page() -> None:
                     use_container_width=True,
                     hide_index=True,
                 )
-                missed_df = _missed_flags_table(sub)
+                missed_df = _missed_flags_table(sub, scoped_events=scoped)
                 with st.expander(
                     "Missed (pending) flags",
                     expanded=False,
                     key=f"sat_missed_{policy_name}_{ctry}",
                 ):
                     st.caption(
-                        "Still pending — rider ID, policy, country, event, flag date (same filters as tables above)."
+                        "Still pending — rider ID, policy, country, event, flag date, parent rider ID, "
+                        "and whether the parent had Notification sent (event 2) in the 7-day proxy window "
+                        "(same filters as tables above)."
                     )
                     if missed_df.empty:
                         st.info("No missed flags for this country in the cohort window.")

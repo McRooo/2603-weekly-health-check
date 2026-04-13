@@ -22,6 +22,9 @@ CATCHUP_PAIRS = [(1, 2), (3, 4), (5, 6)]
 # Flag→completion pairing: one completion assigns all unassigned flags in [C−N, C] (inclusive).
 BATCH_LOOKBACK_DAYS = 28
 
+# Sub-account flags: parent notification sent (event 2) within this many days after the sub's flag satisfies event 1.
+PARENT_NOTIFICATION_PROXY_DAYS = 7
+
 # Scope + mappings copied from sister project
 POLICY_NAME_MAPPINGS = {
     "BAU OMDNR": "OMDNR",

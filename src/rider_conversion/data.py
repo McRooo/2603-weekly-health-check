@@ -55,6 +55,7 @@ def load_rider_policy_event_rows(
     query = f"""
         SELECT
             RIDER_ID AS RIDER_ID,
+            PARENT_RIDER_ID AS PARENT_RIDER_ID,
             FLAG_DATE::DATE AS FLAG_DATE,
             COUNTRY_NAME AS COUNTRY,
             POLICY_NAME AS POLICY,
@@ -76,13 +77,14 @@ def load_rider_policy_event_rows(
     df = pd.DataFrame([r.as_dict() for r in rows])
     if df.empty:
         return pd.DataFrame(
-            columns=["rider_id", "flag_date", "country", "policy", "event_number"]
+            columns=["rider_id", "parent_rider_id", "flag_date", "country", "policy", "event_number"]
         )
 
     df.columns = [c.lower() for c in df.columns]
     df["flag_date"] = pd.to_datetime(df["flag_date"]).dt.date
     df["event_number"] = df["event_number"].astype(int)
     df["rider_id"] = pd.to_numeric(df["rider_id"], errors="coerce").astype("Int64")
+    df["parent_rider_id"] = pd.to_numeric(df["parent_rider_id"], errors="coerce").astype("Int64")
 
     validate_event_numbers(df)
     return df

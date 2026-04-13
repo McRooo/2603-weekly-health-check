@@ -8,9 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from src.config import (
-    CORE_POLICIES,
     DEFAULT_LOOKBACK_WEEKS,
-    Thresholds,
     get_excluded_countries,
     get_included_countries,
 )
@@ -20,14 +18,12 @@ from src.data_access import (
     load_weekly_policy_events,
 )
 from src.metrics import (
-    build_health_table,
     build_period_country_policy_events_table,
     build_period_policy_events_table,
     compute_latest_period_completion_warnings,
     select_last_complete_months,
     select_last_complete_weeks,
 )
-from src.rider_conversion.streamlit_page import render_rider_conversion_page
 from src.rider_conversion.satisfaction_view import render_flag_satisfaction_page
 
 st.set_page_config(page_title="MAR Health Check", layout="wide")
@@ -44,33 +40,6 @@ def load_dashboard_data(lookback_weeks: int) -> pd.DataFrame:
 def load_monthly_dashboard_data(lookback_months: int) -> pd.DataFrame:
     raw = load_monthly_policy_events(lookback_months=lookback_months)
     return apply_policy_country_exclusions(raw)
-
-
-def fmt_pct(val: float | None) -> str:
-    if pd.isna(val):
-        return "-"
-    return f"{val:.1f}%"
-
-
-def fmt_count(val: float | None) -> str:
-    if pd.isna(val):
-        return "-"
-    return f"{int(val)}"
-
-
-def style_dataframe_zebra(df: pd.DataFrame):
-    """Very light alternate row shading (odd rows) for readability."""
-    if df.empty:
-        return df
-    d = df.reset_index(drop=True)
-
-    def row_style(row: pd.Series) -> list[str]:
-        pos = int(row.name)
-        if pos % 2 == 1:
-            return ["background-color: rgba(0, 0, 0, 0.055)"] * len(row)
-        return [""] * len(row)
-
-    return d.style.apply(row_style, axis=1)
 
 
 def _completion_ratio_text_color(ratio: float) -> str:
@@ -351,24 +320,18 @@ def render_detail_events_view(
 view = st.sidebar.radio(
     "Page",
     options=[
-        "Health Check",
         "Detailed Weekly Events",
         "Detailed Monthly Events",
-        "Rider conversion",
         "Flag satisfaction",
     ],
 )
-
-if view == "Rider conversion":
-    render_rider_conversion_page()
-    st.stop()
 
 if view == "Flag satisfaction":
     render_flag_satisfaction_page()
     st.stop()
 
 st.title("MAR Health Check")
-st.caption("Compact weekly monitoring by country x policy x event type.")
+st.caption("Policy events by country (aggregate Snowflake view).")
 
 if view != "Detailed Monthly Events":
     lookback_weeks = st.sidebar.slider("Lookback weeks", min_value=6, max_value=26, value=DEFAULT_LOOKBACK_WEEKS)
@@ -379,9 +342,6 @@ if view == "Detailed Monthly Events":
     n_complete_months = st.sidebar.slider("Complete months to show", min_value=3, max_value=24, value=4)
 else:
     n_complete_months = 4
-wow_threshold = st.sidebar.slider("Significance threshold (WoW %)", min_value=5, max_value=80, value=20)
-min_prev_volume = st.sidebar.slider("Min previous-week volume", min_value=5, max_value=200, value=30)
-stable_band = st.sidebar.slider("Catch-up stable band (pp)", min_value=1, max_value=10, value=2)
 
 DETAIL_POLICY_ORDER = [
     "OMDNR",
@@ -394,12 +354,6 @@ DETAIL_POLICY_ORDER = [
     "Withheld GPS",
 ]
 
-thresholds = Thresholds(
-    wow_significance_pct=float(wow_threshold),
-    min_previous_volume=int(min_prev_volume),
-    ratio_delta_stable_band=float(stable_band),
-)
-
 if view == "Detailed Monthly Events":
     sql_month_lookback = max(24, n_complete_months + 2)
     base_df = load_monthly_dashboard_data(sql_month_lookback)
@@ -410,82 +364,7 @@ if base_df.empty:
     st.warning("No data returned for selected lookback or exclusions.")
     st.stop()
 
-if view == "Health Check":
-    health_df = build_health_table(base_df, thresholds)
-    if health_df.empty:
-        st.warning("No health metrics available after processing.")
-        st.stop()
-    week_options = sorted(health_df["week_start"].dropna().unique())
-    with st.expander("Filters", expanded=False):
-        selected_week = st.selectbox("Week", options=week_options, index=len(week_options) - 1)
-
-        country_options = sorted(health_df["country"].dropna().unique())
-        selected_countries = st.multiselect("Countries", options=country_options, default=country_options)
-
-        policy_options = [p for p in CORE_POLICIES if p in set(health_df["policy_display"].unique())]
-        selected_policies = st.multiselect("Policies", options=policy_options, default=policy_options)
-
-        event_type_options = sorted(health_df["event_type"].dropna().unique())
-        selected_event_types = st.multiselect("Event type", options=event_type_options, default=event_type_options)
-
-    filtered = health_df[
-        (health_df["week_start"] == selected_week)
-        & (health_df["country"].isin(selected_countries))
-        & (health_df["policy_display"].isin(selected_policies))
-        & (health_df["event_type"].isin(selected_event_types))
-    ].copy()
-
-    if filtered.empty:
-        st.info("No rows match current filters.")
-        st.stop()
-
-    filtered["current_week"] = filtered["rider_count"].map(fmt_count)
-    filtered["previous_week"] = filtered["prev_week_count"].map(fmt_count)
-    filtered["wow_pct_fmt"] = filtered["wow_pct"].map(fmt_pct)
-    filtered["completion_ratio"] = filtered["completion_ratio_pct"].map(fmt_pct)
-    filtered["ratio_delta_pp_fmt"] = filtered["ratio_delta_pp"].map(lambda x: "-" if pd.isna(x) else f"{x:+.1f}pp")
-
-    show_cols = [
-        "policy_display",
-        "country",
-        "event_label",
-        "event_type",
-        "current_week",
-        "previous_week",
-        "wow_pct_fmt",
-        "signal",
-        "completion_ratio",
-        "ratio_delta_pp_fmt",
-        "catchup_status",
-    ]
-    display_df = filtered[show_cols].rename(
-        columns={
-            "policy_display": "Policy",
-            "country": "Country",
-            "event_label": "Event",
-            "event_type": "Type",
-            "current_week": "Current",
-            "previous_week": "Previous",
-            "wow_pct_fmt": "WoW %",
-            "signal": "Significance",
-            "completion_ratio": "Completion ratio",
-            "ratio_delta_pp_fmt": "Ratio delta",
-            "catchup_status": "Catch-up",
-        }
-    )
-
-    st.dataframe(style_dataframe_zebra(display_df), use_container_width=True, hide_index=True)
-
-    sig_count = (filtered["signal"] != "NORMAL").sum()
-    catching_up_count = (filtered["catchup_status"] == "catching_up").sum()
-    falling_behind_count = (filtered["catchup_status"] == "falling_behind").sum()
-
-    metric_cols = st.columns(3)
-    metric_cols[0].metric("Significant signals", int(sig_count))
-    metric_cols[1].metric("Catching up", int(catching_up_count))
-    metric_cols[2].metric("Falling behind", int(falling_behind_count))
-
-elif view == "Detailed Weekly Events":
+if view == "Detailed Weekly Events":
     # Defensive re-application: filters can only reduce this dataset, never bypass exclusions.
     complete_df = apply_policy_country_exclusions(select_last_complete_weeks(base_df, n_weeks=4))
     if complete_df.empty:

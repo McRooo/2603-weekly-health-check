@@ -286,4 +286,141 @@ def test_missed_flags_table_pending_only():
     assert out["Policy"].iloc[0] == "Slow Service"
     assert out["Country"].iloc[0] == "UK"
     assert "Notification" in out["Event"].iloc[0]
+    assert out["Parent Rider ID"].iloc[0] == ""
+    assert out["Parent rider received Notification sent?"].iloc[0] == "N/A"
+
+
+def test_missed_flags_table_parent_columns_with_scoped_events():
+    from src.rider_conversion.satisfaction_view import _missed_flags_table
+
+    pairs = pd.DataFrame(
+        [
+            {
+                "rider_id": 10,
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "flag_event_number": 1,
+                "flag_date": date(2026, 3, 1),
+                "status": "pending",
+                "parent_rider_id": 999,
+            },
+        ]
+    )
+    scoped = pd.DataFrame(
+        [
+            {
+                "rider_id": 999,
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "event_number": 2,
+                "flag_date": date(2026, 3, 3),
+            },
+        ]
+    )
+    out = _missed_flags_table(pairs, scoped_events=scoped)
+    assert out["Parent Rider ID"].iloc[0] == 999
+    assert out["Parent rider received Notification sent?"].iloc[0] == "Yes"
+
+    scoped_no = pd.DataFrame(
+        [
+            {
+                "rider_id": 999,
+                "policy_display": "Slow Service",
+                "country": "UK",
+                "event_number": 2,
+                "flag_date": date(2026, 3, 20),
+            },
+        ]
+    )
+    out2 = _missed_flags_table(pairs, scoped_events=scoped_no)
+    assert out2["Parent rider received Notification sent?"].iloc[0] == "No"
+
+
+def test_parent_notification_proxy_sub_pending_parent_notified_within_7_days():
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 1, 31))
+    sub_id, parent_id = 100, 200
+    events = pd.DataFrame(
+        [
+            {
+                "rider_id": sub_id,
+                "parent_rider_id": parent_id,
+                "flag_date": date(2026, 1, 5),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 1,
+            },
+            {
+                "rider_id": parent_id,
+                "flag_date": date(2026, 1, 8),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 2,
+            },
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["status"] == "converted"
+    assert row["pairing_source"] == "parent_account_proxy"
+    assert row["completed_date"] == date(2026, 1, 8)
+    assert int(row["completed_event_number"]) == 2
+
+
+def test_parent_notification_proxy_no_match_beyond_7_day_window():
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 3, 31))
+    sub_id, parent_id = 101, 201
+    events = pd.DataFrame(
+        [
+            {
+                "rider_id": sub_id,
+                "parent_rider_id": parent_id,
+                "flag_date": date(2026, 1, 5),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 1,
+            },
+            {
+                "rider_id": parent_id,
+                "flag_date": date(2026, 1, 13),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 2,
+            },
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["status"] == "pending"
+    assert row["pairing_source"] == "batch"
+
+
+def test_sub_own_notification_uses_batch_not_parent_proxy():
+    cohort = AnalysisWindow(date(2026, 1, 1), date(2026, 1, 31))
+    sub_id, parent_id = 102, 202
+    events = pd.DataFrame(
+        [
+            {
+                "rider_id": sub_id,
+                "parent_rider_id": parent_id,
+                "flag_date": date(2026, 1, 5),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 1,
+            },
+            {
+                "rider_id": sub_id,
+                "flag_date": date(2026, 1, 7),
+                "country": "UK",
+                "policy_display": "Slow Service",
+                "event_number": 2,
+            },
+        ]
+    )
+    out = pair_flags_to_completions(events, cohort)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["status"] == "converted"
+    assert row["pairing_source"] == "batch"
 
