@@ -320,9 +320,9 @@ def render_detail_events_view(
 view = st.sidebar.radio(
     "Page",
     options=[
+        "Flag satisfaction",
         "Detailed Weekly Events",
         "Detailed Monthly Events",
-        "Flag satisfaction",
     ],
 )
 
